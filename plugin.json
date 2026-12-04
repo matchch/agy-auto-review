@@ -1,0 +1,15 @@
+{
+  "name": "agy-auto-review",
+  "displayName": "Agy Auto Review",
+  "version": "1.0.0",
+  "description": "Automatic permission review plugin for Antigravity with incremental context caching and read-only inspection tools.",
+  "author": {
+    "name": "matchch",
+    "url": "https://github.com/matchch"
+  },
+  "homepage": "https://github.com/matchch/agy-auto-review#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/matchch/agy-auto-review.git"
+  }
+}
