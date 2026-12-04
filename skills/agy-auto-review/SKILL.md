@@ -15,7 +15,7 @@ Context-aware automatic permission review plugin for Antigravity.
 - **CLI entrypoint**: `~/.gemini/config/plugins/agy-auto-review/scripts/cli.mjs`
 - **Settings file**: `~/.gemini/antigravity-cli/plugin_data/agy-auto-review/settings.json`
 - **Audit logs**: `~/.gemini/antigravity-cli/plugin_data/agy-auto-review/logs/permission-review.jsonl`
-- **Estimated cost**: ~2 CNY/day for moderate daily usage on DeepSeek's official API (`deepseek-flash`).
+- **Performance & cost**: Routine/sandboxed calls pass through with 0 ms LLM overhead; typical LLM reviews take ~1–3 s (3–6 s with multi-round inspection); ~2 CNY/day for moderate daily usage on DeepSeek (`deepseek-flash`).
 
 ## Antigravity Mode Compatibility
 

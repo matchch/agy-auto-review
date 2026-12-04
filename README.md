@@ -16,9 +16,12 @@ A context-aware automatic permission review plugin for Antigravity. Before risky
 - **On-demand inspection**: When needed, the review model can read referenced local scripts/directories or look back at truncated/omitted conversation history — and discards those temporary reads afterward so they do not bloat future checks.
 - **Safe fallback**: Dangerous or unauthorized actions are blocked with a clear reason; repeated blocks pause further attempts automatically; if the review API times out or is unavailable, the plugin steps aside and hands control back to Antigravity's native approval prompts.
 
-## Estimated Cost
+## Performance & Cost
 
-Based on the author's real-world usage with DeepSeek's official API (`deepseek-flash`), moderate daily usage costs around **2 CNY/day**.
+Based on the author's real-world usage with DeepSeek's official API (`deepseek-flash`, default `high` reasoning):
+
+- **Latency**: Routine workspace edits and sandboxed commands pass through with **0 ms** LLM overhead; typical LLM reviews finish in **1–3 s** (or **3–6 s** when the reviewer inspects local scripts or earlier history).
+- **Cost**: Moderate daily usage costs around **2 CNY/day**.
 
 ## Antigravity Mode Compatibility
 

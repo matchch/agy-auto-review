@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { buildSystemPrompt, parseReviewAssessment, serializePermissionRequest } from '../lib/codex-guardian.mjs';
 import { MAX_TOOL_CALLS_PER_ROUND, MAX_TOOL_ROUNDS } from '../lib/constants.mjs';
 import { classifyToolCall, matchSensitivePathRule } from '../lib/gate.mjs';
-import { createReviewerEngine } from '../lib/reviewer.mjs';
+import { createReviewerEngine, tryAcquireTrunkLock } from '../lib/reviewer.mjs';
 import { createSettingsStore } from '../lib/settings.mjs';
 import {
   executeReviewerToolCall,
@@ -687,6 +687,120 @@ test('codex-guardian: parses compact allow, rejects contradictory allow on criti
     { step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>latest goal</USER_REQUEST>' }
   ]);
   assert.equal(rendered.stats.directUserEntriesRetained, 2);
+});
+
+test('reviewer: concurrent reviews run second call as ephemeral fork and reclaim stale/dead-PID locks', async () => {
+  const env = makeTempEnv();
+  try {
+    const transcriptPath = join(env.root, 'transcript.jsonl');
+    writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        content: '<USER_REQUEST>\n并发运行两个检查命令\n</USER_REQUEST>'
+      })}\n`,
+      'utf8'
+    );
+
+    const settingsStore = createSettingsStore({ dataDirectory: env.dataDir });
+    settingsStore.set({ apiKey: 'sk-test' });
+
+    let releaseFirst;
+    const firstBlocked = new Promise(resolve => {
+      releaseFirst = resolve;
+    });
+    let firstEntered;
+    const firstStarted = new Promise(resolve => {
+      firstEntered = resolve;
+    });
+
+    const makeEngine = (label, delayGate) =>
+      createReviewerEngine({
+        settingsStore,
+        dataDirectory: env.dataDir,
+        home: env.home,
+        requestImpl: async () => {
+          if (delayGate) {
+            firstEntered();
+            await delayGate;
+          }
+          return {
+            text: `{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"${label}"}`,
+            rawContent: '',
+            reasoningContent: '',
+            toolCalls: [],
+            finishReason: 'stop',
+            usage: { input: 200, cacheRead: 0, cacheWrite: 0, output: 20, reasoning: 5 }
+          };
+        }
+      });
+
+    const engineA = makeEngine('owner-A', firstBlocked);
+    const engineB = makeEngine('fork-B', null);
+
+    const pA = engineA.evaluatePreToolUse({
+      conversationId: 'conv-concurrent',
+      workspacePaths: [env.workspace],
+      cwd: env.workspace,
+      transcriptPath,
+      toolCall: { id: 'a', name: 'run_command', args: { CommandLine: 'curl https://a.example', BypassSandbox: true } }
+    });
+    await firstStarted;
+
+    // B arrives while A holds the trunk lock: must run as ephemeral fork and NOT mutate persisted trunk.
+    const resB = await engineB.evaluatePreToolUse({
+      conversationId: 'conv-concurrent',
+      workspacePaths: [env.workspace],
+      cwd: env.workspace,
+      transcriptPath,
+      toolCall: { id: 'b', name: 'run_command', args: { CommandLine: 'curl https://b.example', BypassSandbox: true } }
+    });
+    assert.equal(resB.hookOutput.decision, 'auto_approve');
+    assert.equal(resB.ephemeralFork, true);
+    const sessionFilesMid = readdirSync(join(env.dataDir, 'sessions'));
+    assert.equal(sessionFilesMid.filter(f => f.endsWith('.json')).length, 0);
+    assert.equal(sessionFilesMid.filter(f => f.endsWith('.lock')).length, 1);
+
+    // Release A: commits trunk cleanly and removes lock file.
+    releaseFirst();
+    const resA = await pA;
+    assert.equal(resA.hookOutput.decision, 'auto_approve');
+    assert.equal(resA.ephemeralFork, undefined);
+
+    const sessionFilesAfter = readdirSync(join(env.dataDir, 'sessions'));
+    assert.equal(sessionFilesAfter.filter(f => f.endsWith('.lock')).length, 0);
+    const jsonFile = sessionFilesAfter.find(f => f.endsWith('.json'));
+    assert.ok(jsonFile);
+    const saved = JSON.parse(readFileSync(join(env.dataDir, 'sessions', jsonFile), 'utf8'));
+    assert.match(saved.trunk.messages[1].content, /owner-A/);
+
+    // Stale lock reclamation: dead PID lock must be reclaimed immediately without deadlock.
+    const lockPath = join(env.dataDir, 'sessions', 'dead-pid.lock');
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: 999_999_999, token: 'dead-token', acquiredAt: Date.now() }),
+      'utf8'
+    );
+    const reclaimedDead = tryAcquireTrunkLock(lockPath, { staleMs: 180_000 });
+    assert.equal(reclaimedDead.acquired, true);
+    reclaimedDead.release();
+    assert.equal(existsSync(lockPath), false);
+
+    // Stale lock reclamation: expired TTL lock (even with current PID) must also be reclaimed.
+    writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: process.pid, token: 'old-token', acquiredAt: Date.now() - 300_000 }),
+      'utf8'
+    );
+    const reclaimedTtl = tryAcquireTrunkLock(lockPath, { staleMs: 1_000 });
+    assert.equal(reclaimedTtl.acquired, true);
+    reclaimedTtl.release();
+    assert.equal(existsSync(lockPath), false);
+  } finally {
+    env.cleanup();
+  }
 });
 
 test('hook-entry.mjs end-to-end subprocess fast-path and PreInvocation', () => {
