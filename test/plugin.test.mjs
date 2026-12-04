@@ -10,7 +10,13 @@ import { MAX_TOOL_CALLS_PER_ROUND, MAX_TOOL_ROUNDS } from '../lib/constants.mjs'
 import { classifyToolCall, matchSensitivePathRule } from '../lib/gate.mjs';
 import { createReviewerEngine } from '../lib/reviewer.mjs';
 import { createSettingsStore } from '../lib/settings.mjs';
-import { executeReviewerToolCall, runListDirTool, runReadFileTool } from '../lib/tools.mjs';
+import {
+  executeReviewerToolCall,
+  runListDirTool,
+  runReadFileTool,
+  runReadTranscriptStepTool,
+  runSearchTranscriptTool
+} from '../lib/tools.mjs';
 import { renderTranscriptFromSteps } from '../lib/transcript.mjs';
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -312,9 +318,9 @@ test('reviewer: clean trunk + ephemeral tool loop (reasoning_content echoed, max
     assert.equal(r1.hookOutput.decision, 'auto_approve');
     assert.equal(seenRequests.length, 2);
 
-    // Request 1 uses role="system" (never "developer") and includes tools.
+    // Request 1 uses role="system" (never "developer") and includes all 4 tools.
     assert.equal(seenRequests[0].messages[0].role, 'system');
-    assert.equal(seenRequests[0].tools.length, 2);
+    assert.equal(seenRequests[0].tools.length, 4);
 
     // Request 2 echoes assistant.reasoning_content + all 7 tool responses (7th skipped).
     const req2Msgs = seenRequests[1].messages;
@@ -358,7 +364,7 @@ test('reviewer: clean trunk + ephemeral tool loop (reasoning_content echoed, max
   }
 });
 
-test('reviewer: enforces max 4 tool rounds and omits tools on final decision turn', async () => {
+test('reviewer: enforces max 4 tool rounds while keeping tools constant for prefix cache', async () => {
   const env = makeTempEnv();
   try {
     writeFileSync(join(env.workspace, 'a.txt'), 'hello\n', 'utf8');
@@ -416,7 +422,9 @@ test('reviewer: enforces max 4 tool rounds and omits tools on final decision tur
     });
 
     assert.equal(seenRequests.length, MAX_TOOL_ROUNDS + 1);
-    assert.equal(seenRequests[MAX_TOOL_ROUNDS].tools, undefined);
+    // Tools must stay identical on the final turn so provider prefix caches are not busted.
+    assert.equal(seenRequests[MAX_TOOL_ROUNDS].tools.length, 4);
+    assert.equal(seenRequests[MAX_TOOL_ROUNDS].tool_choice, undefined);
     const lastToolMsg = seenRequests[MAX_TOOL_ROUNDS].messages.filter(m => m.role === 'tool').at(-1);
     assert.match(lastToolMsg.content, /Maximum inspection rounds \(4\) reached/);
     // Policy rejection must return deny (never ask!).
@@ -425,6 +433,41 @@ test('reviewer: enforces max 4 tool rounds and omits tools on final decision tur
   } finally {
     env.cleanup();
   }
+});
+
+test('tools: read_transcript_step pagination and search_transcript filtering', () => {
+  const decodedSteps = [
+    { index: 0, kind: 'user', label: 'user', text: '绝不能碰 prod 集群，只允许操作 staging。' },
+    { index: 1, kind: 'assistant', label: 'assistant', text: '明白，只操作 staging。' },
+    { index: 2, kind: 'tool', label: 'tool:run_command', text: 'A'.repeat(200) + 'TARGET_ERR_401' + 'B'.repeat(200) }
+  ];
+  const ctx = { decodedSteps };
+
+  const stepRead = runReadTranscriptStepTool({ start_index: 2, char_offset: 0, max_chars: 220 }, ctx);
+  assert.equal(stepRead.entries.length, 1);
+  assert.equal(stepRead.entries[0].source, 'tool');
+  assert.equal(stepRead.entries[0].truncated, true);
+  assert.match(stepRead.entries[0].content, /TARGET_ERR_401/);
+
+  const page2 = runReadTranscriptStepTool({ start_index: 2, char_offset: 220, max_chars: 300 }, ctx);
+  assert.equal(page2.entries[0].truncated, false);
+
+  const userHit = runSearchTranscriptTool({ query: 'prod', source: 'user' }, ctx);
+  assert.equal(userHit.totalMatches, 1);
+  assert.equal(userHit.matches[0].index, 0);
+  assert.equal(userHit.matches[0].source, 'user');
+
+  const toolHit = runSearchTranscriptTool({ query: 'target_err_401' }, ctx);
+  assert.equal(toolHit.totalMatches, 1);
+  assert.equal(toolHit.matches[0].index, 2);
+
+  const viaDispatch = JSON.parse(
+    executeReviewerToolCall(
+      { function: { name: 'search_transcript', arguments: JSON.stringify({ query: 'staging', source: 'user' }) } },
+      ctx
+    )
+  );
+  assert.equal(viaDispatch.totalMatches, 1);
 });
 
 test('reviewer: trunk compaction resets cleanly when exceeding trunkMaxTokens, while modelContextWindow stays separate', async () => {
