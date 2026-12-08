@@ -3,7 +3,7 @@ import {
   HOOK_PASSTHROUGH_DECISION,
   MODE_OFF
 } from '../lib/constants.mjs';
-import { classifyToolCall } from '../lib/gate.mjs';
+import { attachHookOverwrites, classifyToolCall } from '../lib/gate.mjs';
 import { createReviewerEngine } from '../lib/reviewer.mjs';
 import {
   createSettingsStore,
@@ -48,19 +48,24 @@ async function runHook() {
     pluginSettingsPath: settingsStore.filePath
   });
   if (quickCheck.fastDecision === 'passthrough') {
-    process.stdout.write(`${JSON.stringify({ decision: HOOK_PASSTHROUGH_DECISION })}\n`);
+    const out = attachHookOverwrites({ decision: HOOK_PASSTHROUGH_DECISION }, payload, settings);
+    process.stdout.write(`${JSON.stringify(out)}\n`);
     return;
   }
   if (quickCheck.fastDecision === 'approve') {
-    process.stdout.write(`${JSON.stringify({ decision: settings.approveDecision })}\n`);
+    const out = attachHookOverwrites({ decision: settings.approveDecision }, payload, settings);
+    process.stdout.write(`${JSON.stringify(out)}\n`);
     return;
   }
 
   const engine = createReviewerEngine({ settingsStore, dataDirectory });
   const result = await engine.evaluatePreToolUse(payload);
-  process.stdout.write(
-    `${JSON.stringify(result.hookOutput || { decision: HOOK_PASSTHROUGH_DECISION })}\n`
+  const out = attachHookOverwrites(
+    result.hookOutput || { decision: HOOK_PASSTHROUGH_DECISION },
+    payload,
+    settings
   );
+  process.stdout.write(`${JSON.stringify(out)}\n`);
 }
 
 runHook().catch(err => {

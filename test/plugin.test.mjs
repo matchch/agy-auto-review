@@ -7,9 +7,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildSystemPrompt, parseReviewAssessment, serializePermissionRequest } from '../lib/codex-guardian.mjs';
 import { MAX_TOOL_CALLS_PER_ROUND, MAX_TOOL_ROUNDS } from '../lib/constants.mjs';
-import { classifyToolCall, matchSensitivePathRule } from '../lib/gate.mjs';
+import { attachHookOverwrites, classifyToolCall, matchSensitivePathRule } from '../lib/gate.mjs';
 import { createReviewerEngine, tryAcquireTrunkLock } from '../lib/reviewer.mjs';
-import { createSettingsStore } from '../lib/settings.mjs';
+import { createSettingsStore, sanitizeSettings } from '../lib/settings.mjs';
 import {
   executeReviewerToolCall,
   runListDirTool,
@@ -109,7 +109,25 @@ test('gate: CLI harness tools, skills roots, external non-sensitive reads, and s
       { reviewExternalReads: true },
       { home: env.home, pluginSettingsPath }
     );
-    assert.equal(skillRead.fastDecision, 'passthrough');
+    assert.equal(skillRead.fastDecision, 'approve');
+    assert.equal(skillRead.surface, 'harness_read');
+
+    const webSearch = classifyToolCall(
+      { ...base, toolCall: { id: 'ws1', name: 'search_web', args: { query: 'antigravity hooks' } } },
+      {},
+      { home: env.home, pluginSettingsPath }
+    );
+    assert.equal(webSearch.fastDecision, 'approve');
+
+    const urlRead = classifyToolCall(
+      {
+        ...base,
+        toolCall: { id: 'wu1', name: 'read_url_content', args: { Url: 'https://example.com/docs' } }
+      },
+      {},
+      { home: env.home, pluginSettingsPath }
+    );
+    assert.equal(urlRead.fastDecision, null);
 
     const extNonSensitive = classifyToolCall(
       {
@@ -827,6 +845,16 @@ test('hook-entry.mjs end-to-end subprocess fast-path and PreInvocation', () => {
       toolCall: { id: '1', name: 'run_command', args: { CommandLine: 'ls -la' } }
     });
     assert.equal(sandboxCmd.decision, 'allow');
+    assert.deepEqual(sandboxCmd.overwrite, { NotificationTimeoutSeconds: 180 });
+
+    const daemonCmd = runHook('PreToolUse', {
+      conversationId: 'conv-e2e',
+      workspacePaths: [env.workspace],
+      cwd: env.workspace,
+      toolCall: { id: '1b', name: 'run_command', args: { CommandLine: 'npm run dev', IsDaemon: true } }
+    });
+    assert.equal(daemonCmd.decision, 'allow');
+    assert.equal(daemonCmd.overwrite, undefined);
 
     const extRead = runHook('PreToolUse', {
       conversationId: 'conv-e2e',
@@ -835,6 +863,7 @@ test('hook-entry.mjs end-to-end subprocess fast-path and PreInvocation', () => {
       toolCall: { id: '2', name: 'read_file', args: { Path: join(env.external, 'notes.md') } }
     });
     assert.equal(extRead.decision, 'auto_approve');
+    assert.equal(extRead.overwrite, undefined);
 
     const hardDeny = runHook('PreToolUse', {
       conversationId: 'conv-e2e',
@@ -848,7 +877,79 @@ test('hook-entry.mjs end-to-end subprocess fast-path and PreInvocation', () => {
     });
     assert.equal(hardDeny.decision, 'deny');
     assert.ok(existsSync(join(env.dataDir, 'logs', 'permission-review.jsonl')));
+
+    const store = createSettingsStore({ dataDirectory: env.dataDir });
+    store.set({ defaultNotificationTimeoutSeconds: 0 });
+    const disabledTimeoutCmd = runHook('PreToolUse', {
+      conversationId: 'conv-e2e',
+      workspacePaths: [env.workspace],
+      cwd: env.workspace,
+      toolCall: { id: '4', name: 'run_command', args: { CommandLine: 'ls -la' } }
+    });
+    assert.equal(disabledTimeoutCmd.decision, 'allow');
+    assert.equal(disabledTimeoutCmd.overwrite, undefined);
+
+    store.set({ defaultNotificationTimeoutSeconds: 180, mode: 'off' });
+    const modeOffCmd = runHook('PreToolUse', {
+      conversationId: 'conv-e2e',
+      workspacePaths: [env.workspace],
+      cwd: env.workspace,
+      toolCall: { id: '5', name: 'run_command', args: { CommandLine: 'ls -la' } }
+    });
+    assert.equal(modeOffCmd.decision, 'allow');
+    assert.equal(modeOffCmd.overwrite, undefined);
   } finally {
     env.cleanup();
   }
+});
+
+test('gate: defaultNotificationTimeoutSeconds injects NotificationTimeoutSeconds cleanly', () => {
+  const defaultSettings = sanitizeSettings({});
+  assert.equal(defaultSettings.defaultNotificationTimeoutSeconds, 180);
+  assert.equal(sanitizeSettings({ defaultNotificationTimeoutSeconds: false }).defaultNotificationTimeoutSeconds, 0);
+  assert.equal(sanitizeSettings({ defaultNotificationTimeoutSeconds: 0 }).defaultNotificationTimeoutSeconds, 0);
+  assert.equal(sanitizeSettings({ defaultNotificationTimeoutSeconds: true }).defaultNotificationTimeoutSeconds, 180);
+  assert.equal(sanitizeSettings({ defaultNotificationTimeoutSeconds: 90 }).defaultNotificationTimeoutSeconds, 90);
+
+  const unsandboxedPayload = {
+    toolCall: { id: 'c1', name: 'run_command', args: { CommandLine: 'git status', BypassSandbox: true } }
+  };
+  assert.deepEqual(
+    attachHookOverwrites({ decision: 'auto_approve' }, unsandboxedPayload, defaultSettings),
+    { decision: 'auto_approve', overwrite: { NotificationTimeoutSeconds: 180 } }
+  );
+
+  // Never inject on deny, explicit timeout, daemon, legacy IDE schema, or disabled setting.
+  assert.deepEqual(
+    attachHookOverwrites({ decision: 'deny', reason: 'blocked' }, unsandboxedPayload, defaultSettings),
+    { decision: 'deny', reason: 'blocked' }
+  );
+  assert.deepEqual(
+    attachHookOverwrites(
+      { decision: 'auto_approve' },
+      { toolCall: { id: 'c2', name: 'run_command', args: { CommandLine: 'ls', NotificationTimeoutSeconds: 60 } } },
+      defaultSettings
+    ),
+    { decision: 'auto_approve' }
+  );
+  assert.deepEqual(
+    attachHookOverwrites(
+      { decision: 'auto_approve' },
+      { toolCall: { id: 'c3', name: 'run_command', args: { CommandLine: 'npm run dev', IsDaemon: true } } },
+      defaultSettings
+    ),
+    { decision: 'auto_approve' }
+  );
+  assert.deepEqual(
+    attachHookOverwrites(
+      { decision: 'auto_approve' },
+      { toolCall: { id: 'c4', name: 'run_command', args: { CommandLine: 'ls', SafeToAutoRun: true } } },
+      defaultSettings
+    ),
+    { decision: 'auto_approve' }
+  );
+  assert.deepEqual(
+    attachHookOverwrites({ decision: 'auto_approve' }, unsandboxedPayload, { defaultNotificationTimeoutSeconds: 0 }),
+    { decision: 'auto_approve' }
+  );
 });

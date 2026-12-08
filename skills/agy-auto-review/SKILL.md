@@ -19,15 +19,17 @@ Context-aware automatic permission review plugin for Antigravity.
 
 ## Antigravity Mode Compatibility
 
-- **`Auto` (Recommended / target mode)**: Best experience — sandboxed commands and workspace edits pass through; unsandboxed commands, external writes/deletes, and sensitive paths are auto-reviewed.
-- **`Turbo`**: Regular commands pass through unreviewed (respecting Turbo intent); only external writes/deletes and sensitive paths are still reviewed. Use `cli.mjs mode off` to disable all review, or set `sandboxPassthrough: false` to review all commands without a sandbox.
-- **`Default` / `Accept Edits` / `Plan`**: Routine sandboxed/in-workspace actions pass through to Antigravity's native behavior. Recommend switching to **`Auto`** if the user expects full auto-approval.
+- **Antigravity CLI (Recommended)**: `Agent Mode: accept-edits` + `Sandbox Mode: On` (`enableTerminalSandbox: true`) + `Tool Permission: proceed-in-sandbox`. Full OS sandbox with zero-overhead workspace edits & sandboxed commands; unsandboxed commands, external writes/deletes, URL reads, MCP tools, and sensitive paths are auto-reviewed solely by this plugin (no host double-review).
+- **Antigravity App / Desktop (Recommended)**: **`Default`** permission preset (sandbox enabled, workspace & sandboxed actions allowed, outside-sandbox/external/web/MCP actions handled by this plugin).
+- **`Auto` mode (CLI & App)**: Works, but Antigravity's built-in sandbox-escape reviewer still runs after this plugin for `BypassSandbox` commands (adding ~5–8 s latency and still prompting if the built-in reviewer rejects the command). Recommend switching to the setups above if the user hits unexpected `Reason: ...` prompts or slow double reviews.
+- **`Turbo`**: Regular commands pass through unreviewed; only external writes/deletes and sensitive paths trigger review. Use `cli.mjs mode off` to disable all review, or set `sandboxPassthrough: false` to review all commands without a sandbox.
+- **`Default` (CLI) / `Plan`**: Routine in-workspace actions pass through to Antigravity's native diff/planning behavior.
 
 ## What It Covers
 
 - **Zero-overhead passthrough**: Regular in-workspace reads/edits, sandboxed terminal commands, and built-in harness tools.
-- **Fast auto-approval**: Non-sensitive file reads outside the workspace (when `reviewExternalReads` is `false`).
-- **LLM auto-review**: Unsandboxed commands (e.g., network access), writes/deletes outside the workspace (including multi-repo edits), and reads/writes on sensitive credential paths (`.env*`, `.ssh/`, private keys, cloud/CLI auth dirs, and user-defined `extraSensitivePaths`).
+- **Fast auto-approval**: Global Skills/plugin reads, `search_web`, and non-sensitive file reads outside the workspace (when `reviewExternalReads` is `false`).
+- **LLM auto-review**: Unsandboxed commands (e.g., network access), writes/deletes outside the workspace (including multi-repo edits), `read_url_content`, MCP tools, and reads/writes on sensitive credential paths (`.env*`, `.ssh/`, private keys, cloud/CLI auth dirs, and user-defined `extraSensitivePaths`).
 - **Hard block**: Direct edits to Antigravity host settings or this plugin's own `settings.json`.
 
 ## When Manual Prompts Still Appear (Cannot Be Auto-Approved)
@@ -36,6 +38,7 @@ Context-aware automatic permission review plugin for Antigravity.
 - **Blocked risky/unauthorized actions**: When the reviewer rejects an action, the agent receives the risk reason and must ask the user for explicit confirmation or use a safer alternative.
 - **Plugin self-protection**: Agents are hard-blocked from editing plugin or host config files; users must run `cli.mjs` in their terminal to change settings.
 - **API outage / missing key**: The plugin steps aside and hands approval back to Antigravity's native prompts (under the default `fallbackDecision: "allow"`).
+- **Other `PreToolUse` `overwrite` hooks**: If another hook rewrites tool arguments via `overwrite`, Antigravity invalidates prior `auto_approve` decisions and prompts — check `~/.gemini/config/hooks.json` and `.agents/hooks.json`.
 
 ## Initialization & Verification
 
@@ -69,6 +72,7 @@ Agents can read current settings via `node "$CLI" status`; users change them via
 - `reasoning`: `off` | `minimal` | `low` | `medium` | `high` (default) | `xhigh` | `max`
 - `fallbackDecision`: behavior when the review API fails — `allow` (default: hand back to Antigravity's native prompts), `ask` (prompt while respecting Always Allow), `force_ask` (always prompt), or `deny` (block)
 - `sandboxPassthrough`: `true` (default) | `false` (set `false` in unsandboxed environments to review all terminal commands)
+- `defaultNotificationTimeoutSeconds`: `180` (default) | `0` / `false` to disable (injects `NotificationTimeoutSeconds` on non-daemon `run_command` calls missing it; avoid separate `PreToolUse` `overwrite` hooks, which invalidate `auto_approve`)
 - `reviewExternalReads`: `false` (default) | `true`
 - `extraSensitivePaths`: JSON array of extra sensitive paths (e.g., `'["~/.my-cli"]'`)
 - `clear-sessions` / `reset`: CLI subcommands to clear cached review history or restore defaults
